@@ -81,3 +81,5 @@ tool (
 	google.golang.org/protobuf/cmd/protoc-gen-go
 	gotest.tools/gotestsum
 )
+
+replace github.com/xtls/reality => github.com/danpetrv/REALITY v0.0.0-20261225065318-f7b1bd1d9f8b
