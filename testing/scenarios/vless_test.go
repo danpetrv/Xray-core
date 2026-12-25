@@ -590,7 +590,7 @@ func TestVlessXtlsVisionReality(t *testing.T) {
 
 // This testing test all known utls fingerprint in tls.PresetFingerprints that support reality (expect unsafe and random*)
 // Beacuse figerprint support may be broken after utls/reality update
-// Known working fingerprint: chrome, firefox, safari
+// This fork accepts legacy fingerprints without X25519MLKEM768 as well.
 func TestVlessRealityFingerprints(t *testing.T) {
 	t.Parallel()
 	target := realityTarget(t)
@@ -726,7 +726,7 @@ func TestVlessRealityFingerprints(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	for _, fingerprint := range []string{"chrome", "firefox", "safari"} {
+	for _, fingerprint := range []string{"chrome", "firefox", "safari", "ios", "edge", "qq"} {
 		t.Run(fingerprint, func(t *testing.T) {
 			t.Parallel()
 			testFingerprint(t, fingerprint)
