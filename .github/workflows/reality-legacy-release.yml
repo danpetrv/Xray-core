@@ -126,7 +126,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist
-          COMMID=$(git describe --always --dirty)
+          COMMID=$(git describe --tags --always --dirty)
           build_one() {
             ARCH=$1
             ASSET=$2
