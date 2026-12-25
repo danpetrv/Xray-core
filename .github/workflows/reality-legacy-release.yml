@@ -1,0 +1,185 @@
+name: Build legacy REALITY release
+
+on:
+  schedule:
+    - cron: "41 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      upstream_tag:
+        description: "Upstream XTLS/Xray-core release tag (empty = latest release)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: reality-legacy-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      UPSTREAM_REPO: XTLS/Xray-core
+      FORK_REPO: danpetrv/Xray-core
+      REALITY_REPO: danpetrv/REALITY
+      REALITY_BRANCH: legacy-x25519
+      BRANCH: reality-legacy
+      UPSTREAM_TAG_INPUT: ${{ github.event.inputs.upstream_tag }}
+    steps:
+      - name: Checkout fork branch
+        uses: actions/checkout@v7
+        with:
+          ref: reality-legacy
+          fetch-depth: 0
+
+      - name: Resolve upstream release tag
+        id: upstream
+        run: |
+          if [ -n "${UPSTREAM_TAG_INPUT}" ]; then
+            TAG="${UPSTREAM_TAG_INPUT}"
+          else
+            TAG=$(gh api "repos/${UPSTREAM_REPO}/releases/latest" --jq .tag_name)
+          fi
+          if [ -z "$TAG" ] || [ "$TAG" = "null" ]; then
+            echo "Failed to resolve upstream release tag" >&2
+            exit 1
+          fi
+          RELEASE_TAG="${TAG}-legacy"
+          echo "TAG=${TAG}" >> "$GITHUB_ENV"
+          echo "RELEASE_TAG=${RELEASE_TAG}" >> "$GITHUB_ENV"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "release_tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Check existing release
+        id: check_release
+        run: |
+          if gh release view "${RELEASE_TAG}" --repo "${FORK_REPO}" >/dev/null 2>&1; then
+            echo "Release ${RELEASE_TAG} already exists, nothing to do."
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Merge upstream tag
+        if: steps.check_release.outputs.exists == 'false'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch --no-tags "https://github.com/${UPSTREAM_REPO}.git" "+refs/tags/${TAG}:refs/tags/${TAG}"
+          if ! git merge-base --is-ancestor "${TAG}" HEAD; then
+            git merge --no-edit "${TAG}"
+          fi
+
+      - name: Set up Go
+        if: steps.check_release.outputs.exists == 'false'
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          check-latest: true
+
+      - name: Update legacy REALITY dependency
+        if: steps.check_release.outputs.exists == 'false'
+        run: |
+          REALITY_SHA=$(git ls-remote "https://github.com/${REALITY_REPO}.git" "refs/heads/${REALITY_BRANCH}" | awk '{print $1}')
+          if [ -z "$REALITY_SHA" ]; then
+            echo "Failed to resolve ${REALITY_REPO} ${REALITY_BRANCH}" >&2
+            exit 1
+          fi
+          COMMIT_DATE=$(gh api "repos/${REALITY_REPO}/commits/${REALITY_SHA}" --jq .commit.committer.date)
+          TS=$(date -u -d "$COMMIT_DATE" +%Y%m%d%H%M%S)
+          REALITY_VERSION="v0.0.0-${TS}-${REALITY_SHA:0:12}"
+          echo "REALITY_SHA=${REALITY_SHA}" >> "$GITHUB_ENV"
+          echo "REALITY_VERSION=${REALITY_VERSION}" >> "$GITHUB_ENV"
+          go mod edit -replace="github.com/xtls/reality=github.com/danpetrv/REALITY@${REALITY_VERSION}"
+          go mod tidy
+          git add go.mod go.sum
+          if ! git diff --cached --quiet; then
+            git commit -m "build: Use legacy REALITY ${REALITY_SHA:0:12} for ${TAG}"
+          fi
+
+      - name: Run legacy REALITY tests
+        if: steps.check_release.outputs.exists == 'false'
+        run: go test ./testing/scenarios -run TestVlessRealityFingerprints -count=1
+
+      - name: Download geodata
+        if: steps.check_release.outputs.exists == 'false'
+        run: |
+          mkdir -p resources
+          for ITEM in "geoip.dat geoip/geoip-lite.dat" "geosite.dat geosite/geosite.dat"; do
+            set -- $ITEM
+            FILE_NAME=$1
+            SOURCE=$2
+            curl -fsSL "https://raw.githubusercontent.com/XTLS/Xray-rules-dat/release/${SOURCE}" -o "resources/${FILE_NAME}"
+            EXPECTED=$(curl -fsSL "https://raw.githubusercontent.com/XTLS/Xray-rules-dat/release/${SOURCE}.sha256sum" | awk '{print $1}')
+            ACTUAL=$(sha256sum "resources/${FILE_NAME}" | awk '{print $1}')
+            if [ "$EXPECTED" != "$ACTUAL" ]; then
+              echo "Checksum mismatch for ${FILE_NAME}" >&2
+              exit 1
+            fi
+          done
+
+      - name: Build Linux binaries
+        if: steps.check_release.outputs.exists == 'false'
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          COMMID=$(git describe --always --dirty)
+          build_one() {
+            ARCH=$1
+            ASSET=$2
+            RAW=$3
+            OUTDIR=$(mktemp -d)
+            GOOS=linux GOARCH="$ARCH" CGO_ENABLED=0 go build \
+              -o "$OUTDIR/xray" \
+              -trimpath -buildvcs=false -gcflags="all=-l=4" \
+              -ldflags="-X github.com/xtls/xray-core/core.build=${COMMID} -s -w -buildid=" \
+              -v ./main
+            cp resources/geoip.dat resources/geosite.dat "$OUTDIR/"
+            cp README.md LICENSE "$OUTDIR/"
+            cp "$OUTDIR/xray" "dist/${RAW}"
+            (cd "$OUTDIR" && zip -9qr "${GITHUB_WORKSPACE}/dist/Xray-${ASSET}.zip" .)
+            rm -rf "$OUTDIR"
+            FILE="dist/Xray-${ASSET}.zip"
+            DGST="${FILE}.dgst"
+            : > "$DGST"
+            for METHOD in md5 sha1 sha256 sha512; do
+              case "$METHOD" in
+                md5) LABEL=MD5 ;;
+                sha1) LABEL=SHA1 ;;
+                sha256) LABEL=SHA2-256 ;;
+                sha512) LABEL=SHA2-512 ;;
+              esac
+              DIGEST=$(openssl dgst -"$METHOD" "$FILE" | sed 's/.*= //')
+              echo "${LABEL}= ${DIGEST}" >> "$DGST"
+            done
+          }
+          build_one amd64 linux-64 xray-linux-amd64
+          build_one arm64 linux-arm64-v8a xray-linux-arm64
+          (cd dist && sha256sum xray-linux-amd64 xray-linux-arm64 Xray-*.zip Xray-*.zip.dgst > sha256sums.txt)
+          dist/xray-linux-amd64 version
+
+      - name: Push branch and create release
+        if: steps.check_release.outputs.exists == 'false'
+        run: |
+          set -euo pipefail
+          git push origin "HEAD:${BRANCH}"
+          git tag -a "${RELEASE_TAG}" -m "${RELEASE_TAG}"
+          git push origin "refs/tags/${RELEASE_TAG}"
+          cat > release-notes.md <<EOF
+          Automated build of Xray-core \`${TAG}\` with REALITY from [\`${REALITY_REPO}\`](https://github.com/${REALITY_REPO}) branch \`${REALITY_BRANCH}\` (\`${REALITY_SHA}\`).
+
+          REALITY accepts ClientHello messages without \`X25519MLKEM768\`, restoring the behavior before upstream commit [\`8cdf7bf9c7f0\`](https://github.com/XTLS/REALITY/commit/8cdf7bf9c7f09cb9814bf08c3eb877f68b85fba8).
+
+          Assets:
+          - \`xray-linux-amd64\`, \`xray-linux-arm64\` — raw binaries for Remnawave Node \`CUSTOM_CORE_URL\` or panel \`core.url\` + \`core.sha256\`
+          - \`Xray-linux-64.zip\`, \`Xray-linux-arm64-v8a.zip\` and \`.dgst\` — upstream-compatible archives
+          - \`sha256sums.txt\` — SHA-256 checksums
+          EOF
+          gh release create "${RELEASE_TAG}" dist/* \
+            --repo "${FORK_REPO}" \
+            --title "Xray-core ${TAG} + REALITY legacy X25519" \
+            --notes-file release-notes.md \
+            --verify-tag
